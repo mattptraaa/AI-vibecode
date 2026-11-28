@@ -1,4 +1,4 @@
-:root{--logo:url("/assets/logo.svg");--sky:#5BC0F8;--sky-d:#2A9AE0;--sky-l:#DDF1FD;--ink:#0E2A47;--ink2:#46627F;--paper:#F6FBFF;--card:#fff;--line:#CFE6F5;--hb:#5BC0F8;--hi:#0E2A47;--hi2:#12395C;--hbtn:#0E2A47;--hbtn-t:#fff;--hov:rgba(255,255,255,.55);--sh:#0E2A47;--shd:rgba(14,42,71,.22);
+:root{--logo:url("/assets/aistudio/20260315_082126-removebg-preview_b0c3dca7.png");--sky:#5BC0F8;--sky-d:#2A9AE0;--sky-l:#DDF1FD;--ink:#0E2A47;--ink2:#46627F;--paper:#F6FBFF;--card:#fff;--line:#CFE6F5;--hb:#5BC0F8;--hi:#0E2A47;--hi2:#12395C;--hbtn:#0E2A47;--hbtn-t:#fff;--hov:rgba(255,255,255,.55);--sh:#0E2A47;--shd:rgba(14,42,71,.22);
 box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--sky-d:#7CCBFA;--sky-l:#12314D;--ink:#EAF5FF;--ink2:#A3BDD3;--paper:#0B1B2B;--card:#102338;--line:#1E3A56;--hb:#0B2238;--hi:#EAF5FF;--hi2:#A3BDD3;--hbtn:#5BC0F8;--hbtn-t:#0E2A47;--hov:rgba(255,255,255,.1);--sh:#2A9AE0;--shd:rgba(0,0,0,.6)}}
 :root[data-theme="dark"]{--sky-d:#7CCBFA;--sky-l:#12314D;--ink:#EAF5FF;--ink2:#A3BDD3;--paper:#0B1B2B;--card:#102338;--line:#1E3A56;--hb:#0B2238;--hi:#EAF5FF;--hi2:#A3BDD3;--hbtn:#5BC0F8;--hbtn-t:#0E2A47;--hov:rgba(255,255,255,.1);--sh:#2A9AE0;--shd:rgba(0,0,0,.6)}
@@ -12,7 +12,7 @@ button{cursor:pointer}
 #root{height:100%;display:flex;flex-direction:column}
 .bar{flex:none;background:var(--hb);color:var(--hi);display:flex;align-items:center;gap:20px;padding:8px 22px;min-height:64px}
 .brand{margin-right:auto;display:flex;align-items:center;gap:10px;font-family:'Bricolage Grotesque';font-weight:800;font-size:19px;white-space:nowrap}
-.mark{width:44px;height:44px;border-radius:50%;background:#fff var(--logo) center/84% no-repeat;flex:none}
+.mark{width:44px;height:44px;border-radius:50%;background:#fff var(--logo) center/90% no-repeat;flex:none}
 .nav{display:flex;gap:6px;flex:1;overflow-x:auto;scrollbar-width:none}
 .nav::-webkit-scrollbar{display:none}
 .nav a{padding:8px 12px;border-radius:99px;font-weight:600;font-size:14px;white-space:nowrap}
