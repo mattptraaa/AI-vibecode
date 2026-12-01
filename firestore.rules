@@ -139,7 +139,21 @@ service cloud.firestore {
     // KELAS COLLECTION
     match /kelas/{classId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow create: if isAdmin() || isPj(classId) || (
+        isSignedIn() &&
+        request.resource.data.keys().hasOnly(['id', 'memberCount']) &&
+        request.resource.data.id == classId &&
+        request.resource.data.memberCount is number &&
+        request.resource.data.memberCount >= 0 &&
+        request.resource.data.memberCount <= 1
+      );
+      allow update: if isAdmin() || isPj(classId) || (
+        isSignedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount']) &&
+        request.resource.data.memberCount is number &&
+        request.resource.data.memberCount >= 0
+      );
+      allow delete: if isAdmin();
 
       // Members subcollection
       match /members/{memberId} {
@@ -236,6 +250,19 @@ service cloud.firestore {
     match /about_items/{itemId} {
       allow read: if true;
       allow write: if isAdmin();
+    }
+
+    // PORTAL LINKS COLLECTION
+    match /portal_links/{linkId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // META COLLECTION (Timestamp cache invalidation: pengumuman, about_items, portal_links)
+    match /meta/{metaId} {
+      allow read: if true;
+      allow write: if (metaId == 'pengumuman' && isModerator()) ||
+        ((metaId == 'about_items' || metaId == 'portal_links') && isAdmin());
     }
   }
 }

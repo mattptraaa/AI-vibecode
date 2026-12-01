@@ -29,6 +29,7 @@ import {
   limit,
   startAfter,
   onSnapshot,
+  increment,
   DocumentSnapshot
 } from 'firebase/firestore';
 import {
@@ -51,7 +52,8 @@ import {
   NotificationItem,
   ReportItem,
   UserRole,
-  AboutItem
+  AboutItem,
+  PortalLinkItem
 } from './types';
 import { compressImage, compressAvatar } from './utils/imageCompressor';
 import { Ico, SunIcon, MoonIcon, UserSvgIcon } from './components/MockupIcons';
@@ -60,7 +62,72 @@ import { ToolsMahasiswa } from './components/ToolsMahasiswa';
 import { ClassMeetingsView } from './components/ClassMeetingsView';
 
 const ADMIN_EMAIL = 'rahmatadisaputra021@gmail.com';
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 10;
+
+const CACHE_KEYS = {
+  POSTS: 'utf_cache_posts_v1',
+  POSTS_LAST_VISIT: 'utf_posts_last_visit_v1',
+  POSTS_LAST_SYNC: 'utf_posts_last_sync_v1',
+  ANN: 'utf_cache_pengumuman_v1',
+  ABOUT: 'utf_cache_about_v1',
+  PORTAL: 'utf_cache_portal_links_v1'
+};
+
+interface CachedCollection<T> {
+  updatedAt: number;
+  items: T[];
+}
+
+function safeReadCache<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteCache(key: string, value: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function savePostsToCache(postsList: PostItem[]) {
+  const active = postsList
+    .filter((p) => !p.deleted)
+    .slice(0, 40)
+    .map((p) => ({
+      ...p,
+      commentsOpen: false,
+      commentsLoaded: false,
+      comments: undefined
+    }));
+  if (!safeWriteCache(CACHE_KEYS.POSTS, active)) {
+    // Fallback jika quota localStorage penuh karena gambar/PDF base64 besar
+    const slim = active.map((p) => ({
+      ...p,
+      imageBase64: p.imageBase64 && p.imageBase64.length > 60000 ? '' : p.imageBase64,
+      pdfBase64: ''
+    }));
+    safeWriteCache(CACHE_KEYS.POSTS, slim);
+  }
+}
+
+const DEFAULT_PORTAL_LINKS: PortalLinkItem[] = [
+  { id: 'myut', title: 'MyUT', url: 'https://myut.ut.ac.id', desc: 'myut.ut.ac.id', order: 1 },
+  { id: 'tuton', title: 'Tuton', url: 'https://elearning.ut.ac.id', desc: 'elearning.ut.ac.id', order: 2 },
+  { id: 'kalender', title: 'Kalender Akademik', url: 'https://ut.ac.id/kalender-akademik', desc: 'ut.ac.id/kalender-akademik', order: 3 },
+  { id: 'katalog', title: 'Katalog Mahasiswa', url: 'https://ut.ac.id/katalog', desc: 'ut.ac.id/katalog', order: 4 },
+  { id: 'pustaka', title: 'Ruang Baca Modul', url: 'https://pustaka.ut.ac.id', desc: 'pustaka.ut.ac.id', order: 5 },
+  { id: 'silayar', title: 'Praktikum/Tuweb/TTM', url: 'https://silayar.ut.ac.id', desc: 'silayar.ut.ac.id', order: 6 },
+  { id: 'aksi', title: 'Informasi Kelulusan dan Surat Keaktifan Studi', url: 'https://aksi.ut.ac.id', desc: 'aksi.ut.ac.id', order: 7 },
+  { id: 'hallo-ut', title: 'Laporan Mahasiswa', url: 'https://hallo-ut.ut.ac.id', desc: 'hallo-ut.ut.ac.id', order: 8 }
+];
 
 // Helper to format dates cleanly without bugs (supports Firestore Timestamp, numbers, ISO strings)
 const formatCommentDate = (rawDate: any): string => {
@@ -181,16 +248,40 @@ export default function App() {
   const [activeNotifPreview, setActiveNotifPreview] = useState<{ notif: NotificationItem; post?: PostItem | null } | null>(null);
   const lastTargetParamRef = useRef<string>('');
 
-  // Search
+  // Search & cached users
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFilter, setSearchFilter] = useState<'all' | 'fol'>('all');
   const [allUsersList, setAllUsersList] = useState<UserProfile[]>([]);
+  const allUsersListRef = useRef<UserProfile[]>([]);
+  useEffect(() => {
+    allUsersListRef.current = allUsersList;
+  }, [allUsersList]);
+
+  // Pagination for Users (Moderasi / Kelola PJ / Search)
+  const [modUsersLoading, setModUsersLoading] = useState(false);
+  const [hasMoreModUsers, setHasMoreModUsers] = useState(true);
+  const lastUserDocRef = useRef<DocumentSnapshot | null>(null);
+  const modUsersLoadedRef = useRef(false);
+
+  // Reports state (paginated on Moderasi)
+  const [reportsList, setReportsList] = useState<ReportItem[]>([]);
+  const [reportsLoading, setReportsLoading] = useState(false);
+  const [hasMoreReports, setHasMoreReports] = useState(false);
+  const lastReportDocRef = useRef<DocumentSnapshot | null>(null);
+  const reportsLoadedRef = useRef(false);
 
   // Feed & Posts state
-  const [posts, setPosts] = useState<PostItem[]>([]);
+  const [posts, setPosts] = useState<PostItem[]>(() => {
+    const cached = safeReadCache<PostItem[]>(CACHE_KEYS.POSTS);
+    return Array.isArray(cached) ? cached.filter((p) => !p.deleted) : [];
+  });
+  const postsRef = useRef<PostItem[]>(posts);
+  useEffect(() => {
+    postsRef.current = posts;
+  }, [posts]);
   const [postsLoading, setPostsLoading] = useState(false);
   const [hasMorePosts, setHasMorePosts] = useState(true);
-  const [lastVisibleDoc, setLastVisibleDoc] = useState<DocumentSnapshot | null>(null);
+  const lastVisibleDocRef = useRef<DocumentSnapshot | null>(null);
   const [feedTab, setFeedTab] = useState<'feed' | 'ann'>('feed');
   const [topicFilter, setTopicFilter] = useState<string>('Semua');
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
@@ -257,16 +348,32 @@ export default function App() {
   const [editAnnContent, setEditAnnContent] = useState('');
   const [editAnnCategory, setEditAnnCategory] = useState('Umum');
 
-  // Kelas Members state
+  // Kelas Members & Counter state
   const [classMembers, setClassMembers] = useState<KelasMemberItem[]>([]);
+  const [myClassMembership, setMyClassMembership] = useState<KelasMemberItem | null>(null);
+  const [classMemberCounts, setClassMemberCounts] = useState<Record<string, number>>({});
+  const [classMembersLoading, setClassMembersLoading] = useState(false);
+  const [hasMoreClassMembers, setHasMoreClassMembers] = useState(false);
+  const lastClassMemberDocRef = useRef<DocumentSnapshot | null>(null);
+  const loadedMateriClassRef = useRef<Record<string, boolean>>({});
+  const loadedKelasMetaRef = useRef(false);
   const [isApplyingClass, setIsApplyingClass] = useState(false);
 
   // Profile view / Edit state
   const [editingProfile, setEditingProfile] = useState(false);
   const [userListModal, setUserListModal] = useState<{ open: boolean; title: string; users: UserProfile[] } | null>(null);
 
-  // About items state (Admin editable and addable)
-  const [aboutItems, setAboutItems] = useState<AboutItem[]>([]);
+  // Portal Link UT state (cached via meta/portal_links + localStorage)
+  const [portalLinks, setPortalLinks] = useState<PortalLinkItem[]>(() => {
+    const cached = safeReadCache<CachedCollection<PortalLinkItem>>(CACHE_KEYS.PORTAL);
+    return cached?.items?.length ? cached.items : DEFAULT_PORTAL_LINKS;
+  });
+
+  // About items state (Admin editable and addable, cached via meta/about_items + localStorage)
+  const [aboutItems, setAboutItems] = useState<AboutItem[]>(() => {
+    const cached = safeReadCache<CachedCollection<AboutItem>>(CACHE_KEYS.ABOUT);
+    return cached?.items?.length ? cached.items : [];
+  });
   const [editingAboutItem, setEditingAboutItem] = useState<AboutItem | null>(null);
   const [isAboutModalOpen, setIsAboutModalOpen] = useState(false);
   const [aboutFormTitle, setAboutFormTitle] = useState('');
@@ -389,7 +496,54 @@ export default function App() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
-  // Hash router
+  const mergeUsersCache = useCallback((incoming: UserProfile[]) => {
+    if (!incoming.length) return;
+    setAllUsersList((prev) => {
+      const map = new Map<string, UserProfile>();
+      prev.forEach((u) => map.set(u.uid, u));
+      incoming.forEach((u) => {
+        if (u && u.uid) map.set(u.uid, u);
+      });
+      return Array.from(map.values());
+    });
+  }, []);
+
+  const ensureUserLoadedByUid = useCallback(async (uid: string): Promise<UserProfile | null> => {
+    if (!uid) return null;
+    const cached = allUsersListRef.current.find((u) => u.uid === uid);
+    if (cached) return cached;
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (snap.exists()) {
+        const usr = snap.data() as UserProfile;
+        mergeUsersCache([usr]);
+        return usr;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, [mergeUsersCache]);
+
+  const ensureUserLoadedByUsername = useCallback(async (username: string): Promise<UserProfile | null> => {
+    if (!username) return null;
+    const lower = username.toLowerCase();
+    const cached = allUsersListRef.current.find((u) => u.username.toLowerCase() === lower);
+    if (cached) return cached;
+    try {
+      const snap = await getDocs(query(collection(db, 'users'), where('username', '==', lower), limit(1)));
+      if (!snap.empty) {
+        const usr = snap.docs[0].data() as UserProfile;
+        mergeUsersCache([usr]);
+        return usr;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, [mergeUsersCache]);
+
+  // Hash router (stable listener, no re-registration on allUsersList updates)
   useEffect(() => {
     const handleHash = () => {
       const hash = window.location.hash.replace(/^#\/?/, '') || 'home';
@@ -405,8 +559,14 @@ export default function App() {
         const params = new URLSearchParams(paramPart);
         const u = params.get('u');
         if (u) {
-          const match = allUsersList.find((usr) => usr.username.toLowerCase() === u.toLowerCase());
-          if (match) setViewedAccount(match);
+          const match = allUsersListRef.current.find((usr) => usr.username.toLowerCase() === u.toLowerCase());
+          if (match) {
+            setViewedAccount(match);
+          } else {
+            ensureUserLoadedByUsername(u).then((loaded) => {
+              if (loaded) setViewedAccount(loaded);
+            });
+          }
         }
       }
     };
@@ -414,7 +574,7 @@ export default function App() {
     window.addEventListener('hashchange', handleHash);
     handleHash();
     return () => window.removeEventListener('hashchange', handleHash);
-  }, [allUsersList]);
+  }, [ensureUserLoadedByUsername]);
 
   // Listen to Auth State
   useEffect(() => {
@@ -434,6 +594,7 @@ export default function App() {
               data.role = 'admin';
             }
             setUserProfile(data);
+            mergeUsersCache([data]);
           } else {
             const defaultRole: UserRole = isBootstrap ? 'admin' : 'member';
             const newProfile: UserProfile = {
@@ -452,6 +613,7 @@ export default function App() {
             };
             await setDoc(userDocRef, newProfile);
             setUserProfile(newProfile);
+            mergeUsersCache([newProfile]);
           }
         } catch (error) {
           handleFirestoreError(error, OperationType.GET, `users/${currentFirebaseUser.uid}`);
@@ -460,20 +622,24 @@ export default function App() {
         localStorage.removeItem('utf_session_start');
         localStorage.removeItem('utf_last_active');
         setUserProfile(null);
+        setAllUsersList([]);
+        lastUserDocRef.current = null;
+        modUsersLoadedRef.current = false;
       }
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [mergeUsersCache]);
 
-  // Listen to personal notifications
+  // Listen to personal notifications (terbatas 30 item terbaru, dibersihkan saat unmount/logout)
   useEffect(() => {
-    if (!firebaseUser) {
+    const uid = firebaseUser?.uid;
+    if (!uid) {
       setNotifications([]);
       return;
     }
 
-    const notifCol = collection(db, 'notifications', firebaseUser.uid, 'items');
+    const notifCol = collection(db, 'notifications', uid, 'items');
     const q = query(notifCol, orderBy('createdAt', 'desc'), limit(30));
 
     const unsubscribe = onSnapshot(
@@ -483,55 +649,183 @@ export default function App() {
         setNotifications(items);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, `notifications/${firebaseUser.uid}/items`);
+        handleFirestoreError(error, OperationType.LIST, `notifications/${uid}/items`);
       }
     );
 
     return () => unsubscribe();
-  }, [firebaseUser]);
+  }, [firebaseUser?.uid]);
 
-  // Fetch / Listen to announcements
+  // Fetch Pengumuman via meta/pengumuman + localStorage cache (tanpa onSnapshot)
   useEffect(() => {
-    const annCol = collection(db, 'announcements');
-    const q = query(annCol, orderBy('createdAt', 'desc'), limit(20));
+    let cancelled = false;
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
+    const loadAnnouncementsWithMeta = async () => {
+      const cached = safeReadCache<CachedCollection<AnnouncementItem>>(CACHE_KEYS.ANN);
+      if (cached && Array.isArray(cached.items)) {
+        setAnnouncements(cached.items);
+      }
+
+      try {
+        const metaSnap = await getDoc(doc(db, 'meta', 'pengumuman'));
+        if (cancelled) return;
+        const remoteUpdatedAt = metaSnap.exists() ? Number(metaSnap.data()?.updatedAt || 0) : -1;
+
+        if (cached && Array.isArray(cached.items) && remoteUpdatedAt >= 0 && cached.updatedAt === remoteUpdatedAt) {
+          // Cache masih valid sesuai meta/pengumuman -> 0 query ke koleksi announcements
+          return;
+        }
+
+        const q = query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(20));
+        const snapshot = await getDocs(q);
+        if (cancelled) return;
         const items = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as AnnouncementItem));
         setAnnouncements(items);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'announcements');
+        safeWriteCache(CACHE_KEYS.ANN, {
+          updatedAt: remoteUpdatedAt >= 0 ? remoteUpdatedAt : 0,
+          items
+        });
+      } catch (error) {
+        if (!cached) {
+          handleFirestoreError(error, OperationType.LIST, 'announcements');
+        }
       }
-    );
+    };
 
-    return () => unsubscribe();
+    loadAnnouncementsWithMeta();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Fetch all users list for mentions, search & kelola anggota (semua anggota tanpa batasan 100)
-  useEffect(() => {
-    if (!firebaseUser) {
-      setAllUsersList([]);
-      return;
+  // Paginated Users Loader (dipakai di Moderasi > Kelola peran, Kelola PJ, Search, dan @mention)
+  const loadUsersPage = useCallback(async (isInitial = true) => {
+    if (!firebaseUser) return;
+    setModUsersLoading(true);
+    try {
+      const usersCol = collection(db, 'users');
+      const q = !isInitial && lastUserDocRef.current
+        ? query(usersCol, orderBy('username'), startAfter(lastUserDocRef.current), limit(PAGE_SIZE))
+        : query(usersCol, orderBy('username'), limit(PAGE_SIZE));
+
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => d.data() as UserProfile);
+      mergeUsersCache(list);
+      lastUserDocRef.current = snap.docs[snap.docs.length - 1] || lastUserDocRef.current;
+      setHasMoreModUsers(snap.docs.length === PAGE_SIZE);
+      modUsersLoadedRef.current = true;
+    } catch {
+      // soft fail
+    } finally {
+      setModUsersLoading(false);
     }
-    const unsubscribe = onSnapshot(
-      collection(db, 'users'),
-      (snapshot) => {
-        setAllUsersList(snapshot.docs.map((d) => d.data() as UserProfile));
-      },
-      () => {
-        getDocs(collection(db, 'users'))
-          .then((snap) => {
-            setAllUsersList(snap.docs.map((d) => d.data() as UserProfile));
-          })
-          .catch(() => {});
+  }, [firebaseUser, mergeUsersCache]);
+
+  // Load followers & following untuk halaman Profil / Akun secara on-demand
+  const loadFollowersForUid = useCallback(async (targetUid: string, followingUids: string[] = []) => {
+    if (!firebaseUser || !targetUid) return;
+    try {
+      const fSnap = await getDocs(query(collection(db, 'users'), where('following', 'array-contains', targetUid), limit(50)));
+      const followers = fSnap.docs.map((d) => d.data() as UserProfile);
+      mergeUsersCache(followers);
+
+      const missingFollowing = followingUids.filter(
+        (id) => !allUsersListRef.current.some((u) => u.uid === id)
+      );
+      if (missingFollowing.length > 0) {
+        const fetchedFollowing = await Promise.all(
+          missingFollowing.slice(0, 30).map((id) => getDoc(doc(db, 'users', id)).catch(() => null))
+        );
+        const valid = fetchedFollowing
+          .filter((s): s is DocumentSnapshot => Boolean(s && s.exists()))
+          .map((s) => s.data() as UserProfile);
+        mergeUsersCache(valid);
       }
-    );
-    return () => unsubscribe();
+    } catch {
+      // soft fail
+    }
+  }, [firebaseUser, mergeUsersCache]);
+
+  // Trigger paginated users load hanya saat diperlukan (Moderasi, Kelola PJ, Search)
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const needsUsers =
+      (currentRoute === 'moderasi' && moderasiTab === 'usr') ||
+      (currentRoute === 'kelas' && classTab === 'kelola_pj') ||
+      searchModalOpen;
+
+    if (needsUsers && !modUsersLoadedRef.current && !modUsersLoading) {
+      loadUsersPage(true);
+    }
+  }, [firebaseUser, currentRoute, moderasiTab, classTab, searchModalOpen, modUsersLoading, loadUsersPage]);
+
+  // Trigger load followers on-demand saat membuka Profil / Akun lain
+  useEffect(() => {
+    if (!firebaseUser) return;
+    if (currentRoute === 'profil' && userProfile?.uid) {
+      loadFollowersForUid(userProfile.uid, userProfile.following || []);
+    } else if (currentRoute === 'akun' && viewedAccount?.uid) {
+      loadFollowersForUid(viewedAccount.uid, viewedAccount.following || []);
+    }
+  }, [firebaseUser, currentRoute, userProfile?.uid, viewedAccount?.uid, loadFollowersForUid]);
+
+  // Search query prefix lookup di Firestore jika searchModalOpen aktif & user masih ada yang belum dimuat
+  useEffect(() => {
+    if (!firebaseUser || !searchModalOpen || !searchQuery.trim() || !hasMoreModUsers) return;
+    const term = searchQuery.trim().toLowerCase();
+    const timer = setTimeout(async () => {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'users'),
+            where('username', '>=', term),
+            where('username', '<=', term + '\uf8ff'),
+            limit(10)
+          )
+        );
+        mergeUsersCache(snap.docs.map((d) => d.data() as UserProfile));
+      } catch {
+        // soft fail
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [firebaseUser, searchModalOpen, searchQuery, hasMoreModUsers, mergeUsersCache]);
+
+  // Paginated Reports Loader (Moderasi -> Laporan)
+  const loadReportsPage = useCallback(async (isInitial = true) => {
+    if (!firebaseUser) return;
+    setReportsLoading(true);
+    try {
+      const repCol = collection(db, 'reports');
+      const q = !isInitial && lastReportDocRef.current
+        ? query(repCol, orderBy('createdAt', 'desc'), startAfter(lastReportDocRef.current), limit(PAGE_SIZE))
+        : query(repCol, orderBy('createdAt', 'desc'), limit(PAGE_SIZE));
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as ReportItem));
+      setReportsList((prev) => {
+        if (isInitial) return list;
+        const map = new Map<string, ReportItem>();
+        prev.forEach((r) => map.set(r.id, r));
+        list.forEach((r) => map.set(r.id, r));
+        return Array.from(map.values());
+      });
+      lastReportDocRef.current = snap.docs[snap.docs.length - 1] || lastReportDocRef.current;
+      setHasMoreReports(snap.docs.length === PAGE_SIZE);
+      reportsLoadedRef.current = true;
+    } catch {
+      // soft fail
+    } finally {
+      setReportsLoading(false);
+    }
   }, [firebaseUser]);
 
-  // DEFAULT ABOUT ITEMS & Listener
+  useEffect(() => {
+    if (firebaseUser && currentRoute === 'moderasi' && moderasiTab === 'rep' && !reportsLoadedRef.current && !reportsLoading) {
+      loadReportsPage(true);
+    }
+  }, [firebaseUser, currentRoute, moderasiTab, reportsLoading, loadReportsPage]);
+
+  // DEFAULT ABOUT ITEMS & meta/about_items + localStorage cache
   const DEFAULT_ABOUT_ITEMS: AboutItem[] = [
     {
       id: 'instagram',
@@ -564,23 +858,92 @@ export default function App() {
   ];
 
   useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, 'about_items'),
-      (snapshot) => {
-        if (!snapshot.empty) {
-          const items = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as AboutItem));
-          items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          setAboutItems(items);
-        } else {
-          setAboutItems(DEFAULT_ABOUT_ITEMS);
-        }
-      },
-      () => {
+    let cancelled = false;
+
+    const loadAboutWithMeta = async () => {
+      const cached = safeReadCache<CachedCollection<AboutItem>>(CACHE_KEYS.ABOUT);
+      if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+        setAboutItems(cached.items);
+      } else {
         setAboutItems(DEFAULT_ABOUT_ITEMS);
       }
-    );
-    return () => unsubscribe();
+
+      try {
+        const metaSnap = await getDoc(doc(db, 'meta', 'about_items'));
+        if (cancelled) return;
+        const remoteUpdatedAt = metaSnap.exists() ? Number(metaSnap.data()?.updatedAt || 0) : -1;
+
+        if (cached && Array.isArray(cached.items) && cached.items.length > 0 && remoteUpdatedAt >= 0 && cached.updatedAt === remoteUpdatedAt) {
+          return;
+        }
+
+        const snapshot = await getDocs(collection(db, 'about_items'));
+        if (cancelled) return;
+        const items = !snapshot.empty
+          ? snapshot.docs
+              .map((d) => ({ id: d.id, ...d.data() } as AboutItem))
+              .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+          : DEFAULT_ABOUT_ITEMS;
+        setAboutItems(items);
+        safeWriteCache(CACHE_KEYS.ABOUT, {
+          updatedAt: remoteUpdatedAt >= 0 ? remoteUpdatedAt : 0,
+          items
+        });
+      } catch {
+        if (!cancelled && (!cached || !cached.items?.length)) {
+          setAboutItems(DEFAULT_ABOUT_ITEMS);
+        }
+      }
+    };
+
+    loadAboutWithMeta();
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  // Load Portal Link UT via meta/portal_links + localStorage cache
+  useEffect(() => {
+    if (currentRoute !== 'portallinkut') return;
+    let cancelled = false;
+
+    const loadPortalLinksWithMeta = async () => {
+      const cached = safeReadCache<CachedCollection<PortalLinkItem>>(CACHE_KEYS.PORTAL);
+      if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+        setPortalLinks(cached.items);
+      }
+
+      try {
+        const metaSnap = await getDoc(doc(db, 'meta', 'portal_links'));
+        if (cancelled) return;
+        const remoteUpdatedAt = metaSnap.exists() ? Number(metaSnap.data()?.updatedAt || 0) : -1;
+
+        if (cached && Array.isArray(cached.items) && cached.items.length > 0 && remoteUpdatedAt >= 0 && cached.updatedAt === remoteUpdatedAt) {
+          return;
+        }
+
+        const snapshot = await getDocs(collection(db, 'portal_links'));
+        if (cancelled) return;
+        const items = !snapshot.empty
+          ? snapshot.docs
+              .map((d) => ({ id: d.id, ...d.data() } as PortalLinkItem))
+              .sort((a, b) => (a.order || 0) - (b.order || 0))
+          : DEFAULT_PORTAL_LINKS;
+        setPortalLinks(items);
+        safeWriteCache(CACHE_KEYS.PORTAL, {
+          updatedAt: remoteUpdatedAt >= 0 ? remoteUpdatedAt : 0,
+          items
+        });
+      } catch {
+        // fallback ke DEFAULT_PORTAL_LINKS sudah terpasang
+      }
+    };
+
+    loadPortalLinksWithMeta();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentRoute]);
 
   const handleOpenAddAbout = () => {
     setEditingAboutItem(null);
@@ -608,6 +971,8 @@ export default function App() {
     }
     setIsSavingAbout(true);
     try {
+      const now = Date.now();
+      let baseItems = [...aboutItems];
       const existingDocs = await getDocs(collection(db, 'about_items'));
       if (existingDocs.empty) {
         for (const itm of DEFAULT_ABOUT_ITEMS) {
@@ -615,34 +980,45 @@ export default function App() {
             await setDoc(doc(db, 'about_items', itm.id), itm);
           }
         }
+        baseItems = [...DEFAULT_ABOUT_ITEMS];
       }
 
       if (editingAboutItem) {
+        const updatedItem: AboutItem = {
+          ...editingAboutItem,
+          title: aboutFormTitle.trim(),
+          description: aboutFormDesc.trim(),
+          link: aboutFormLink.trim(),
+          icon: aboutFormIcon.trim() || '/assets/icons/instagram.png'
+        };
         await setDoc(
           doc(db, 'about_items', editingAboutItem.id),
           {
-            id: editingAboutItem.id,
-            title: aboutFormTitle.trim(),
-            description: aboutFormDesc.trim(),
-            link: aboutFormLink.trim(),
-            icon: aboutFormIcon.trim() || '/assets/icons/instagram.png',
-            updatedAt: Date.now()
+            ...updatedItem,
+            updatedAt: now
           },
           { merge: true }
         );
+        baseItems = baseItems.map((it) => (it.id === editingAboutItem.id ? updatedItem : it));
         showToast('Informasi About berhasil diperbarui.');
       } else {
         const newDocRef = doc(collection(db, 'about_items'));
-        await setDoc(newDocRef, {
+        const newItem: AboutItem = {
           id: newDocRef.id,
           title: aboutFormTitle.trim(),
           description: aboutFormDesc.trim(),
           link: aboutFormLink.trim(),
           icon: aboutFormIcon.trim() || '/assets/icons/instagram.png',
-          createdAt: Date.now()
-        });
+          createdAt: now
+        };
+        await setDoc(newDocRef, newItem);
+        baseItems = [...baseItems, newItem];
         showToast('Informasi About berhasil ditambahkan.');
       }
+
+      await setDoc(doc(db, 'meta', 'about_items'), { updatedAt: now }, { merge: true });
+      setAboutItems(baseItems);
+      safeWriteCache(CACHE_KEYS.ABOUT, { updatedAt: now, items: baseItems });
       setIsAboutModalOpen(false);
     } catch (err: any) {
       handleFirestoreError(err, OperationType.WRITE, 'about_items');
@@ -655,16 +1031,21 @@ export default function App() {
     if (e) e.stopPropagation();
     if (window.confirm(`Hapus informasi "${item.title}"?`)) {
       try {
+        const now = Date.now();
         const existingDocs = await getDocs(collection(db, 'about_items'));
+        let nextItems: AboutItem[];
         if (existingDocs.empty) {
-          const remaining = DEFAULT_ABOUT_ITEMS.filter((i) => i.id !== item.id);
-          for (const rem of remaining) {
+          nextItems = DEFAULT_ABOUT_ITEMS.filter((i) => i.id !== item.id);
+          for (const rem of nextItems) {
             await setDoc(doc(db, 'about_items', rem.id), rem);
           }
-          setAboutItems(remaining);
         } else {
           await deleteDoc(doc(db, 'about_items', item.id));
+          nextItems = aboutItems.filter((i) => i.id !== item.id);
         }
+        await setDoc(doc(db, 'meta', 'about_items'), { updatedAt: now }, { merge: true });
+        setAboutItems(nextItems);
+        safeWriteCache(CACHE_KEYS.ABOUT, { updatedAt: now, items: nextItems });
         showToast('Informasi About dihapus.');
       } catch (err: any) {
         handleFirestoreError(err, OperationType.DELETE, `about_items/${item.id}`);
@@ -672,49 +1053,133 @@ export default function App() {
     }
   };
 
-  // Fetch / Query Posts (Pagination 20 per batch + always retain pinned posts)
+  // Fetch / Query Posts:
+  // - Kunjungan pertama (tanpa cache): limit(10) + pinned posts
+  // - Kunjungan berikutnya: tampilkan cache localStorage + sinkron delta (createdAt > lastVisit & updatedAt > lastSync untuk edit/pin/soft-delete)
+  // - Muat lagi: pagination dengan startAfter & limit(10)
   const fetchPosts = useCallback(
-    async (isInitial = true) => {
+    async (mode: 'initial' | 'more' | 'refresh' = 'initial') => {
       setPostsLoading(true);
       try {
-        const postsRef = collection(db, 'posts');
+        const postsCol = collection(db, 'posts');
+        const now = Date.now();
+        const cachedPosts = safeReadCache<PostItem[]>(CACHE_KEYS.POSTS);
+        const lastVisit = Number(localStorage.getItem(CACHE_KEYS.POSTS_LAST_VISIT) || '0');
+        const lastSync = Number(localStorage.getItem(CACHE_KEYS.POSTS_LAST_SYNC) || '0');
 
-        // Always query pinned posts on initial fetch so old pinned posts stay pinned
-        let pinnedPosts: PostItem[] = [];
-        if (isInitial) {
-          try {
-            const pinSnap = await getDocs(query(postsRef, where('isPinned', '==', true)));
-            pinnedPosts = pinSnap.docs.map((d) => ({ id: d.id, ...d.data() } as PostItem));
-          } catch (e) {
-            console.error('Error fetching pinned posts:', e);
+        if ((mode === 'initial' || mode === 'refresh') && cachedPosts && cachedPosts.length > 0 && lastVisit > 0) {
+          // Tampilkan cache segera saat initial load
+          if (mode === 'initial') {
+            setPosts(cachedPosts.filter((p) => !p.deleted));
           }
-        }
 
-        let q = query(postsRef, orderBy('createdAt', 'desc'), limit(PAGE_SIZE));
+          const syncPoint = mode === 'refresh' ? (lastSync || lastVisit) : lastVisit;
+          const [newerSnap, updatedSnap] = await Promise.all([
+            getDocs(query(postsCol, where('createdAt', '>', syncPoint), orderBy('createdAt', 'desc'))),
+            getDocs(query(postsCol, where('updatedAt', '>', lastSync || syncPoint))).catch(() => null)
+          ]);
 
-        if (!isInitial && lastVisibleDoc) {
-          q = query(postsRef, orderBy('createdAt', 'desc'), startAfter(lastVisibleDoc), limit(PAGE_SIZE));
-        }
-
-        const snapshot = await getDocs(q);
-        const docs = snapshot.docs;
-        const newPosts = docs.map((d) => ({ id: d.id, ...d.data() } as PostItem));
-
-        if (isInitial) {
           const map = new Map<string, PostItem>();
-          pinnedPosts.forEach((p) => map.set(p.id, p));
-          newPosts.forEach((p) => map.set(p.id, p));
-          setPosts(Array.from(map.values()));
-        } else {
+          const currentSource = mode === 'refresh' && postsRef.current.length > 0 ? postsRef.current : cachedPosts;
+          currentSource.forEach((p) => {
+            if (!p.deleted) map.set(p.id, p);
+          });
+
+          const applyDoc = (docData: PostItem) => {
+            if (docData.deleted) {
+              map.delete(docData.id);
+            } else {
+              const existing = map.get(docData.id);
+              map.set(docData.id, {
+                ...docData,
+                commentsOpen: existing?.commentsOpen,
+                commentsLoaded: existing?.commentsLoaded,
+                comments: existing?.comments
+              });
+            }
+          };
+
+          newerSnap.docs.forEach((d) => applyDoc({ id: d.id, ...d.data() } as PostItem));
+          updatedSnap?.docs.forEach((d) => applyDoc({ id: d.id, ...d.data() } as PostItem));
+
+          const merged = Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          setPosts(merged);
+          savePostsToCache(merged);
+          localStorage.setItem(CACHE_KEYS.POSTS_LAST_VISIT, now.toString());
+          localStorage.setItem(CACHE_KEYS.POSTS_LAST_SYNC, now.toString());
+          if (mode === 'initial') {
+            setHasMorePosts(true);
+          }
+          return;
+        }
+
+        if (mode === 'more') {
+          let q;
+          if (lastVisibleDocRef.current) {
+            q = query(postsCol, orderBy('createdAt', 'desc'), startAfter(lastVisibleDocRef.current), limit(PAGE_SIZE));
+          } else {
+            const nonPinned = postsRef.current.filter((p) => !p.isPinned && typeof p.createdAt === 'number');
+            const oldestCreatedAt = nonPinned.length
+              ? Math.min(...nonPinned.map((p) => p.createdAt))
+              : (postsRef.current.length ? Math.min(...postsRef.current.map((p) => p.createdAt || now)) : now);
+            q = query(postsCol, orderBy('createdAt', 'desc'), startAfter(oldestCreatedAt), limit(PAGE_SIZE));
+          }
+
+          const snapshot = await getDocs(q);
+          const docs = snapshot.docs;
+          const fetched = docs.map((d) => ({ id: d.id, ...d.data() } as PostItem));
+
           setPosts((prev) => {
             const map = new Map<string, PostItem>();
-            prev.forEach((p) => map.set(p.id, p));
-            newPosts.forEach((p) => map.set(p.id, p));
-            return Array.from(map.values());
+            prev.forEach((p) => {
+              if (!p.deleted) map.set(p.id, p);
+            });
+            fetched.forEach((p) => {
+              if (p.deleted) {
+                map.delete(p.id);
+              } else {
+                map.set(p.id, p);
+              }
+            });
+            const next = Array.from(map.values());
+            savePostsToCache(next);
+            return next;
           });
+
+          lastVisibleDocRef.current = docs[docs.length - 1] || lastVisibleDocRef.current;
+          setHasMorePosts(docs.length === PAGE_SIZE);
+          return;
         }
 
-        setLastVisibleDoc(docs[docs.length - 1] || null);
+        // Kunjungan pertama (belum ada cache): limit(10) + pinned posts
+        let pinnedPosts: PostItem[] = [];
+        try {
+          const pinSnap = await getDocs(query(postsCol, where('isPinned', '==', true)));
+          pinnedPosts = pinSnap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as PostItem))
+            .filter((p) => !p.deleted);
+        } catch (e) {
+          console.error('Error fetching pinned posts:', e);
+        }
+
+        const q = query(postsCol, orderBy('createdAt', 'desc'), limit(PAGE_SIZE));
+        const snapshot = await getDocs(q);
+        const docs = snapshot.docs;
+        const newPosts = docs
+          .map((d) => ({ id: d.id, ...d.data() } as PostItem))
+          .filter((p) => !p.deleted);
+
+        const map = new Map<string, PostItem>();
+        pinnedPosts.forEach((p) => map.set(p.id, p));
+        newPosts.forEach((p) => map.set(p.id, p));
+
+        const nextPosts = Array.from(map.values());
+        setPosts(nextPosts);
+        savePostsToCache(nextPosts);
+        localStorage.setItem(CACHE_KEYS.POSTS_LAST_VISIT, now.toString());
+        localStorage.setItem(CACHE_KEYS.POSTS_LAST_SYNC, now.toString());
+
+        lastVisibleDocRef.current = docs[docs.length - 1] || null;
         setHasMorePosts(docs.length === PAGE_SIZE);
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, 'posts');
@@ -723,17 +1188,17 @@ export default function App() {
         setIsRefreshing(false);
       }
     },
-    [lastVisibleDoc]
+    []
   );
 
   useEffect(() => {
-    fetchPosts(true);
-  }, []);
+    fetchPosts('initial');
+  }, [fetchPosts]);
 
-  // Pull to refresh / Segarkan postingan
+  // Pull to refresh / Segarkan postingan (hanya delta terbaru)
   const handleRefresh = async () => {
     setIsRefreshing(true);
-    await fetchPosts(true);
+    await fetchPosts('refresh');
     showToast('Postingan diperbarui');
   };
 
@@ -791,8 +1256,11 @@ export default function App() {
     const match = textBeforeCursor.match(/(?:^|\s)@([a-z0-9_.]*)$/i);
 
     if (match) {
+      if (allUsersListRef.current.length <= 1 && firebaseUser && !modUsersLoadedRef.current && !modUsersLoading) {
+        loadUsersPage(true);
+      }
       const q = match[1].toLowerCase();
-      const filtered = allUsersList
+      const filtered = allUsersListRef.current
         .filter((u) => u.uid !== firebaseUser?.uid && (u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q)))
         .slice(0, 5);
       setMentionSuggestions(filtered);
@@ -880,13 +1348,18 @@ export default function App() {
       }
 
       await setDoc(newPostDoc, postData);
-      setPosts((prev) => [postData as PostItem, ...prev]);
+      setPosts((prev) => {
+        const next = [postData as PostItem, ...prev];
+        savePostsToCache(next);
+        return next;
+      });
+      localStorage.setItem(CACHE_KEYS.POSTS_LAST_SYNC, Date.now().toString());
 
       // Fire notifications for mentions
       const mentionMatches = textToUse.match(/@[a-z0-9_.]{3,20}/gi) || [];
       for (const m of mentionMatches) {
         const uTarget = m.slice(1).toLowerCase();
-        const targetUser = allUsersList.find((u) => u.username.toLowerCase() === uTarget);
+        const targetUser = allUsersListRef.current.find((u) => u.username.toLowerCase() === uTarget) || (await ensureUserLoadedByUsername(uTarget));
         if (targetUser && targetUser.uid !== firebaseUser.uid) {
           const notifRef = doc(collection(db, 'notifications', targetUser.uid, 'items'));
           await setDoc(notifRef, {
@@ -968,9 +1441,11 @@ export default function App() {
       : [...(post.likes || []), firebaseUser.uid];
     const newCount = newLikes.length;
 
-    setPosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, likes: newLikes, likesCount: newCount } : p))
-    );
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === post.id ? { ...p, likes: newLikes, likesCount: newCount } : p));
+      savePostsToCache(next);
+      return next;
+    });
 
     try {
       await updateDoc(doc(db, 'posts', post.id), {
@@ -1009,15 +1484,19 @@ export default function App() {
       }
     }
 
-    const pinTimestamp = newPinState ? Date.now() : undefined;
-    setPosts((prev) =>
-      prev.map((p) => (p.id === post.id ? { ...p, isPinned: newPinState, pinnedAt: pinTimestamp } : p))
-    );
+    const now = Date.now();
+    const pinTimestamp = newPinState ? now : undefined;
+    setPosts((prev) => {
+      const next = prev.map((p) => (p.id === post.id ? { ...p, isPinned: newPinState, pinnedAt: pinTimestamp, updatedAt: now } : p));
+      savePostsToCache(next);
+      return next;
+    });
 
     try {
       await updateDoc(doc(db, 'posts', post.id), {
         isPinned: newPinState,
-        pinnedAt: newPinState ? Date.now() : null
+        pinnedAt: newPinState ? now : null,
+        updatedAt: now
       });
       showToast(newPinState ? 'Postingan disematkan ke paling atas' : 'Sematan dilepas');
     } catch (error) {
@@ -1025,7 +1504,7 @@ export default function App() {
     }
   };
 
-  // Delete Post
+  // Soft Delete Post (supaya cache localStorage di klien lain ikut tersinkronisasi)
   const handleDeletePost = async (post: PostItem) => {
     const canDel =
       post.uid === firebaseUser?.uid ||
@@ -1038,12 +1517,21 @@ export default function App() {
 
     if (!confirm('Hapus postingan ini?')) return;
 
-    setPosts((prev) => prev.filter((p) => p.id !== post.id));
+    const now = Date.now();
+    setPosts((prev) => {
+      const next = prev.filter((p) => p.id !== post.id);
+      savePostsToCache(next);
+      return next;
+    });
     try {
-      await deleteDoc(doc(db, 'posts', post.id));
+      await updateDoc(doc(db, 'posts', post.id), {
+        deleted: true,
+        deletedAt: now,
+        updatedAt: now
+      });
       showToast('Postingan berhasil dihapus.');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `posts/${post.id}`);
+      handleFirestoreError(error, OperationType.UPDATE, `posts/${post.id}`);
     }
   };
 
@@ -1115,24 +1603,26 @@ export default function App() {
         setCurrentRoute('home');
       }
 
-      // Pastikan postingan ada di state posts
-      try {
-        const snap = await getDoc(doc(db, 'posts', targetPostId));
-        if (snap.exists()) {
-          const fetchedPost = { id: snap.id, ...snap.data() } as PostItem;
-          setPosts((prev) => {
-            const alreadyInState = prev.some((p) => p.id === targetPostId);
-            return alreadyInState
-              ? prev.map((p) => (p.id === targetPostId ? { ...p, commentsOpen: true } : p))
-              : [{ ...fetchedPost, commentsOpen: true }, ...prev];
-          });
+      // Pastikan postingan ada di state posts (hindari fetch ulang jika sudah ada dan komentar sudah dimuat)
+      const existingInState = postsRef.current.find((p) => p.id === targetPostId);
+      if (existingInState) {
+        setPosts((prev) => prev.map((p) => (p.id === targetPostId ? { ...p, commentsOpen: true } : p)));
+      } else {
+        try {
+          const snap = await getDoc(doc(db, 'posts', targetPostId));
+          if (snap.exists()) {
+            const fetchedPost = { id: snap.id, ...snap.data() } as PostItem;
+            if (!fetchedPost.deleted) {
+              setPosts((prev) => [{ ...fetchedPost, commentsOpen: true }, ...prev.filter((p) => p.id !== targetPostId)]);
+            }
+          }
+        } catch {
+          // Abaikan
         }
-      } catch {
-        // Abaikan
       }
 
-      // Jika ada komentar atau balasan yang dituju, buka & muat komentar
-      if (targetCommentId || targetReplyId) {
+      // Jika ada komentar atau balasan yang dituju, buka & muat komentar sekali jika belum dimuat
+      if ((targetCommentId || targetReplyId) && !existingInState?.commentsLoaded) {
         try {
           const commentsCol = collection(db, 'posts', targetPostId, 'comments');
           const qSnap = await getDocs(query(commentsCol, orderBy('createdAt', 'asc')));
@@ -1201,9 +1691,10 @@ export default function App() {
     setNotifMenuOpen(false);
 
     if (n.type === 'follow') {
-      const target = allUsersList.find(
-        (u) => u.uid === n.fromUid || (n.fromUsername && u.username.toLowerCase() === n.fromUsername.toLowerCase())
-      );
+      const target =
+        allUsersListRef.current.find(
+          (u) => u.uid === n.fromUid || (n.fromUsername && u.username.toLowerCase() === n.fromUsername.toLowerCase())
+        ) || (await ensureUserLoadedByUid(n.fromUid)) || (n.fromUsername ? await ensureUserLoadedByUsername(n.fromUsername) : null);
       if (target) {
         setViewedAccount(target);
         window.location.hash = `#/akun?u=${encodeURIComponent(target.username)}`;
@@ -1219,8 +1710,11 @@ export default function App() {
         try {
           const snap = await getDoc(doc(db, 'posts', n.postId));
           if (snap.exists()) {
-            foundPost = { id: snap.id, ...snap.data() } as PostItem;
-            setPosts((prev) => [foundPost!, ...prev.filter((p) => p.id !== n.postId)]);
+            const candidate = { id: snap.id, ...snap.data() } as PostItem;
+            if (!candidate.deleted) {
+              foundPost = candidate;
+              setPosts((prev) => [foundPost!, ...prev.filter((p) => p.id !== n.postId)]);
+            }
           }
         } catch {
           // ignore
@@ -1243,9 +1737,10 @@ export default function App() {
     setNotifMenuOpen(false);
 
     if (n.type === 'follow') {
-      const target = allUsersList.find(
-        (u) => u.uid === n.fromUid || (n.fromUsername && u.username.toLowerCase() === n.fromUsername.toLowerCase())
-      );
+      const target =
+        allUsersListRef.current.find(
+          (u) => u.uid === n.fromUid || (n.fromUsername && u.username.toLowerCase() === n.fromUsername.toLowerCase())
+        ) || (await ensureUserLoadedByUid(n.fromUid)) || (n.fromUsername ? await ensureUserLoadedByUsername(n.fromUsername) : null);
       if (target) {
         setViewedAccount(target);
         window.location.hash = `#/akun?u=${encodeURIComponent(target.username)}`;
@@ -1261,8 +1756,11 @@ export default function App() {
         try {
           const snap = await getDoc(doc(db, 'posts', n.postId));
           if (snap.exists()) {
-            foundPost = { id: snap.id, ...snap.data() } as PostItem;
-            setPosts((prev) => [foundPost!, ...prev.filter((p) => p.id !== n.postId)]);
+            const candidate = { id: snap.id, ...snap.data() } as PostItem;
+            if (!candidate.deleted) {
+              foundPost = candidate;
+              setPosts((prev) => [foundPost!, ...prev.filter((p) => p.id !== n.postId)]);
+            }
           }
         } catch {
           // ignore
@@ -1330,17 +1828,20 @@ export default function App() {
         commentsCount: (post.commentsCount || 0) + 1
       });
 
-      setPosts((prev) =>
-        prev.map((p) =>
+      setPosts((prev) => {
+        const next = prev.map((p) =>
           p.id === post.id
             ? {
                 ...p,
                 commentsCount: (p.commentsCount || 0) + 1,
+                commentsLoaded: true,
                 comments: [...(p.comments || []), newComment]
               }
             : p
-        )
-      );
+        );
+        savePostsToCache(next);
+        return next;
+      });
 
       // Realtime update in replies map
       setUserRepliesMap((prev) => {
@@ -1386,7 +1887,7 @@ export default function App() {
       const commentMentions = commentText.match(/@[a-z0-9_.]{3,20}/gi) || [];
       for (const m of commentMentions) {
         const uTarget = m.slice(1).toLowerCase();
-        const targetUser = allUsersList.find((u) => u.username.toLowerCase() === uTarget);
+        const targetUser = allUsersListRef.current.find((u) => u.username.toLowerCase() === uTarget) || (await ensureUserLoadedByUsername(uTarget));
         if (targetUser && targetUser.uid !== firebaseUser.uid && targetUser.uid !== post.uid) {
           const notifRef = doc(collection(db, 'notifications', targetUser.uid, 'items'));
           await setDoc(notifRef, {
@@ -1493,7 +1994,7 @@ export default function App() {
       const replyMentions = replyText.match(/@[a-z0-9_.]{3,20}/gi) || [];
       for (const m of replyMentions) {
         const uTarget = m.slice(1).toLowerCase();
-        const targetUser = allUsersList.find((u) => u.username.toLowerCase() === uTarget);
+        const targetUser = allUsersListRef.current.find((u) => u.username.toLowerCase() === uTarget) || (await ensureUserLoadedByUsername(uTarget));
         if (targetUser && targetUser.uid !== firebaseUser.uid && targetUser.uid !== comment.uid) {
           const notifRef = doc(collection(db, 'notifications', targetUser.uid, 'items'));
           await setDoc(notifRef, {
@@ -1525,6 +2026,7 @@ export default function App() {
     try {
       const results: UserReplyItem[] = [];
       const postsToCheck = posts.filter((p) => (p.commentsCount || 0) > 0);
+      const loadedCommentsPatch: Record<string, CommentItem[]> = {};
 
       await Promise.all(
         postsToCheck.map(async (p) => {
@@ -1535,6 +2037,7 @@ export default function App() {
                 query(collection(db, 'posts', p.id, 'comments'), orderBy('createdAt', 'asc'))
               );
               comments = snap.docs.map((d) => ({ id: d.id, ...d.data() } as CommentItem));
+              loadedCommentsPatch[p.id] = comments;
             } catch {
               return;
             }
@@ -1569,6 +2072,14 @@ export default function App() {
           }
         })
       );
+
+      if (Object.keys(loadedCommentsPatch).length > 0) {
+        setPosts((prev) =>
+          prev.map((p) =>
+            loadedCommentsPatch[p.id] ? { ...p, comments: loadedCommentsPatch[p.id], commentsLoaded: true } : p
+          )
+        );
+      }
 
       results.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       setUserRepliesMap((prev) => ({ ...prev, [targetUid]: results }));
@@ -1783,27 +2294,32 @@ export default function App() {
     }
 
     try {
+      const now = Date.now();
       const postRef = doc(db, 'posts', editingPost.id);
       await updateDoc(postRef, {
         content: editPostContent.trim(),
         topic: editPostTopic,
         link: editPostLink.trim() || null,
-        editedAt: Date.now()
+        editedAt: now,
+        updatedAt: now
       });
 
-      setPosts((prev) =>
-        prev.map((p) =>
+      setPosts((prev) => {
+        const next = prev.map((p) =>
           p.id === editingPost.id
             ? {
                 ...p,
                 content: editPostContent.trim(),
                 topic: editPostTopic,
                 link: editPostLink.trim() || undefined,
-                editedAt: Date.now()
+                editedAt: now,
+                updatedAt: now
               }
             : p
-        )
-      );
+        );
+        savePostsToCache(next);
+        return next;
+      });
 
       showToast('Postingan berhasil diperbarui.');
       setEditingPost(null);
@@ -1835,25 +2351,30 @@ export default function App() {
     }
 
     try {
+      const now = Date.now();
       const annRef = doc(db, 'announcements', editingAnn.id);
       await updateDoc(annRef, {
         content: editAnnContent.trim(),
         category: editAnnCategory,
-        editedAt: Date.now()
+        editedAt: now
       });
 
-      setAnnouncements((prev) =>
-        prev.map((a) =>
+      await setDoc(doc(db, 'meta', 'pengumuman'), { updatedAt: now }, { merge: true });
+
+      setAnnouncements((prev) => {
+        const next = prev.map((a) =>
           a.id === editingAnn.id
             ? {
                 ...a,
                 content: editAnnContent.trim(),
                 category: editAnnCategory,
-                editedAt: Date.now()
+                editedAt: now
               }
             : a
-        )
-      );
+        );
+        safeWriteCache(CACHE_KEYS.ANN, { updatedAt: now, items: next });
+        return next;
+      });
 
       showToast('Pengumuman berhasil diperbarui.');
       setEditingAnn(null);
@@ -1862,60 +2383,184 @@ export default function App() {
     }
   };
 
-  // Listen to members of currentClassId
-  useEffect(() => {
-    if (!firebaseUser || !currentClassId) return;
-    const membersCol = collection(db, 'kelas', currentClassId, 'members');
-    const unsub = onSnapshot(
-      membersCol,
-      (snap) => {
-        const list = snap.docs.map((d) => ({ uid: d.id, ...d.data() } as KelasMemberItem));
-        setClassMembers(list);
-      },
-      () => {
-        // Soft fail
-      }
-    );
-    return () => unsub();
-  }, [firebaseUser, currentClassId]);
-
-  // Listen to materi of currentClassId
-  useEffect(() => {
-    if (!firebaseUser || !currentClassId) return;
-    const materiCol = collection(db, 'kelas', currentClassId, 'materi');
-    const unsub = onSnapshot(
-      query(materiCol, orderBy('createdAt', 'desc')),
-      (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MateriItem));
-        setClassMateri(list);
-      },
-      () => {
-        // Soft fail
-      }
-    );
-    return () => unsub();
-  }, [firebaseUser, currentClassId]);
-
-  // Hak & Status Kelas
+  // Hak & Status Kelas (dicek lewat getDoc tunggal ke kelas/{classId}/members/{uid})
   const isClassManager = isUserAdmin || userProfile?.pjClass === currentClassId || (userProfile?.pjClasses && userProfile.pjClasses.includes(currentClassId));
-  const myClassMembership = classMembers.find((m) => m.uid === firebaseUser?.uid);
   const isClassApproved = isClassManager || myClassMembership?.status === 'ok';
   const isClassPending = !isClassManager && myClassMembership?.status === 'pending';
 
-  // Handler Kelas: Ajukan bergabung
+  // Reset pagination & cache kelas saat pindah currentClassId
+  useEffect(() => {
+    setMyClassMembership(null);
+    setClassMembers([]);
+    lastClassMemberDocRef.current = null;
+    setHasMoreClassMembers(false);
+    setClassMateri([]);
+  }, [currentClassId]);
+
+  // 1. Ambil metadata jumlah peserta (memberCount) dari dokumen kelas saat berada di halaman kegiatan/kelas
+  useEffect(() => {
+    if (!firebaseUser || (currentRoute !== 'kegiatanmahasiswa' && currentRoute !== 'kelas')) return;
+    if (loadedKelasMetaRef.current) return;
+    let cancelled = false;
+
+    const loadKelasMeta = async () => {
+      try {
+        const snap = await getDocs(collection(db, 'kelas'));
+        if (cancelled) return;
+        const counts: Record<string, number> = {};
+        snap.docs.forEach((d) => {
+          const data = d.data() as Partial<KelasItem>;
+          if (typeof data.memberCount === 'number') {
+            counts[d.id] = data.memberCount;
+          }
+        });
+        setClassMemberCounts((prev) => ({ ...prev, ...counts }));
+        loadedKelasMetaRef.current = true;
+      } catch {
+        // soft fail
+      }
+    };
+
+    loadKelasMeta();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, currentRoute]);
+
+  // 2. Cek status keanggotaan user saat ini lewat 1x getDoc(kelas/{classId}/members/{uid})
+  useEffect(() => {
+    if (!firebaseUser || currentRoute !== 'kelas' || !currentClassId) return;
+    let cancelled = false;
+
+    const checkMyMembership = async () => {
+      try {
+        const [memSnap, kelasSnap] = await Promise.all([
+          getDoc(doc(db, 'kelas', currentClassId, 'members', firebaseUser.uid)),
+          classMemberCounts[currentClassId] === undefined
+            ? getDoc(doc(db, 'kelas', currentClassId)).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        if (cancelled) return;
+
+        if (memSnap.exists()) {
+          setMyClassMembership({ uid: memSnap.id, ...memSnap.data() } as KelasMemberItem);
+        } else {
+          setMyClassMembership(null);
+        }
+
+        if (kelasSnap && kelasSnap.exists()) {
+          const data = kelasSnap.data() as Partial<KelasItem>;
+          if (typeof data.memberCount === 'number') {
+            setClassMemberCounts((prev) => ({ ...prev, [currentClassId]: data.memberCount! }));
+          }
+        }
+      } catch {
+        // soft fail
+      }
+    };
+
+    checkMyMembership();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, currentRoute, currentClassId]);
+
+  // 3. Ambil materi tambahan kelas via getDocs hanya saat tab 'materi' dibuka (cache per classId)
+  useEffect(() => {
+    if (!firebaseUser || currentRoute !== 'kelas' || !currentClassId || !isClassApproved || classTab !== 'materi') return;
+    if (loadedMateriClassRef.current[currentClassId]) return;
+    let cancelled = false;
+
+    const loadMateriOnce = async () => {
+      try {
+        const materiCol = collection(db, 'kelas', currentClassId, 'materi');
+        const snap = await getDocs(query(materiCol, orderBy('createdAt', 'desc')));
+        if (cancelled) return;
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as MateriItem));
+        setClassMateri(list);
+        loadedMateriClassRef.current[currentClassId] = true;
+      } catch {
+        // soft fail
+      }
+    };
+
+    loadMateriOnce();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, currentRoute, currentClassId, isClassApproved, classTab]);
+
+  // 4. Paginated loader daftar peserta untuk PJ/Admin di tab 'peserta'
+  const loadClassMembersPage = useCallback(
+    async (isInitial = true, targetClassId = currentClassId) => {
+      if (!firebaseUser || !targetClassId) return;
+      setClassMembersLoading(true);
+      try {
+        const membersCol = collection(db, 'kelas', targetClassId, 'members');
+        if (isInitial) {
+          const [pendingSnap, pageSnap] = await Promise.all([
+            getDocs(query(membersCol, where('status', '==', 'pending'), limit(20))).catch(() => null),
+            getDocs(query(membersCol, orderBy('appliedAt', 'desc'), limit(PAGE_SIZE)))
+          ]);
+          const map = new Map<string, KelasMemberItem>();
+          pendingSnap?.docs.forEach((d) => map.set(d.id, { uid: d.id, ...d.data() } as KelasMemberItem));
+          pageSnap.docs.forEach((d) => map.set(d.id, { uid: d.id, ...d.data() } as KelasMemberItem));
+          setClassMembers(Array.from(map.values()));
+          lastClassMemberDocRef.current = pageSnap.docs[pageSnap.docs.length - 1] || null;
+          setHasMoreClassMembers(pageSnap.docs.length === PAGE_SIZE);
+        } else if (lastClassMemberDocRef.current) {
+          const pageSnap = await getDocs(
+            query(membersCol, orderBy('appliedAt', 'desc'), startAfter(lastClassMemberDocRef.current), limit(PAGE_SIZE))
+          );
+          const fetched = pageSnap.docs.map((d) => ({ uid: d.id, ...d.data() } as KelasMemberItem));
+          setClassMembers((prev) => {
+            const map = new Map<string, KelasMemberItem>();
+            prev.forEach((m) => map.set(m.uid, m));
+            fetched.forEach((m) => map.set(m.uid, m));
+            return Array.from(map.values());
+          });
+          lastClassMemberDocRef.current = pageSnap.docs[pageSnap.docs.length - 1] || lastClassMemberDocRef.current;
+          setHasMoreClassMembers(pageSnap.docs.length === PAGE_SIZE);
+        }
+      } catch {
+        // soft fail
+      } finally {
+        setClassMembersLoading(false);
+      }
+    },
+    [firebaseUser, currentClassId]
+  );
+
+  useEffect(() => {
+    if (firebaseUser && currentRoute === 'kelas' && isClassManager && classTab === 'peserta') {
+      loadClassMembersPage(true, currentClassId);
+    }
+  }, [firebaseUser?.uid, currentRoute, isClassManager, classTab, currentClassId, loadClassMembersPage]);
+
+  // Handler Kelas: Ajukan bergabung (sekalian increment counter memberCount di dokumen kelas)
   const handleApplyJoinClass = async () => {
     if (!firebaseUser || !userProfile) return;
     setIsApplyingClass(true);
     try {
-      const memRef = doc(db, 'kelas', currentClassId, 'members', firebaseUser.uid);
-      await setDoc(memRef, {
+      const newMember: KelasMemberItem = {
         uid: firebaseUser.uid,
         displayName: userProfile.displayName,
         username: userProfile.username,
         photoURL: userProfile.photoURL || '',
         status: 'pending',
         appliedAt: Date.now()
-      });
+      };
+      const memRef = doc(db, 'kelas', currentClassId, 'members', firebaseUser.uid);
+      await setDoc(memRef, newMember);
+      await setDoc(
+        doc(db, 'kelas', currentClassId),
+        { id: currentClassId, memberCount: increment(1) },
+        { merge: true }
+      ).catch(() => {});
+
+      setMyClassMembership(newMember);
+      setClassMembers((prev) => [newMember, ...prev.filter((m) => m.uid !== newMember.uid)]);
+      setClassMemberCounts((prev) => ({ ...prev, [currentClassId]: (prev[currentClassId] || 0) + 1 }));
       showToast('Permintaan bergabung telah dikirim ke PJ Kelas.');
     } catch (err: any) {
       handleFirestoreError(err, OperationType.CREATE, `kelas/${currentClassId}/members`);
@@ -1930,6 +2575,15 @@ export default function App() {
     try {
       const memRef = doc(db, 'kelas', currentClassId, 'members', firebaseUser.uid);
       await deleteDoc(memRef);
+      if ((classMemberCounts[currentClassId] || 0) > 0) {
+        await updateDoc(doc(db, 'kelas', currentClassId), { memberCount: increment(-1) }).catch(() => {});
+      }
+      setMyClassMembership(null);
+      setClassMembers((prev) => prev.filter((m) => m.uid !== firebaseUser.uid));
+      setClassMemberCounts((prev) => ({
+        ...prev,
+        [currentClassId]: Math.max(0, (prev[currentClassId] || 0) - 1)
+      }));
       showToast('Permintaan bergabung dibatalkan.');
     } catch (err: any) {
       handleFirestoreError(err, OperationType.DELETE, `kelas/${currentClassId}/members`);
@@ -1939,11 +2593,18 @@ export default function App() {
   // Handler Kelas: Acc Anggota
   const handleApproveMember = async (memberUid: string) => {
     try {
+      const now = Date.now();
       const memRef = doc(db, 'kelas', currentClassId, 'members', memberUid);
       await updateDoc(memRef, {
         status: 'ok',
-        updatedAt: Date.now()
+        updatedAt: now
       });
+      setClassMembers((prev) =>
+        prev.map((m) => (m.uid === memberUid ? { ...m, status: 'ok', updatedAt: now } : m))
+      );
+      if (memberUid === firebaseUser?.uid) {
+        setMyClassMembership((prev) => (prev ? { ...prev, status: 'ok', updatedAt: now } : prev));
+      }
       showToast('Anggota disetujui bergabung ke kelas.');
     } catch (err: any) {
       handleFirestoreError(err, OperationType.UPDATE, `kelas/${currentClassId}/members`);
@@ -1955,6 +2616,14 @@ export default function App() {
     try {
       const memRef = doc(db, 'kelas', currentClassId, 'members', memberUid);
       await deleteDoc(memRef);
+      if ((classMemberCounts[currentClassId] || 0) > 0) {
+        await updateDoc(doc(db, 'kelas', currentClassId), { memberCount: increment(-1) }).catch(() => {});
+      }
+      setClassMembers((prev) => prev.filter((m) => m.uid !== memberUid));
+      setClassMemberCounts((prev) => ({
+        ...prev,
+        [currentClassId]: Math.max(0, (prev[currentClassId] || 0) - 1)
+      }));
       showToast('Permintaan bergabung ditolak.');
     } catch (err: any) {
       handleFirestoreError(err, OperationType.DELETE, `kelas/${currentClassId}/members`);
@@ -1967,6 +2636,14 @@ export default function App() {
     try {
       const memRef = doc(db, 'kelas', currentClassId, 'members', member.uid);
       await deleteDoc(memRef);
+      if ((classMemberCounts[currentClassId] || 0) > 0) {
+        await updateDoc(doc(db, 'kelas', currentClassId), { memberCount: increment(-1) }).catch(() => {});
+      }
+      setClassMembers((prev) => prev.filter((m) => m.uid !== member.uid));
+      setClassMemberCounts((prev) => ({
+        ...prev,
+        [currentClassId]: Math.max(0, (prev[currentClassId] || 0) - 1)
+      }));
       showToast(`${member.displayName} telah dikeluarkan dari kelas.`);
     } catch (err: any) {
       handleFirestoreError(err, OperationType.DELETE, `kelas/${currentClassId}/members`);
@@ -2132,13 +2809,13 @@ export default function App() {
                       <button
                         type="button"
                         onClick={async () => {
-                          const batchPromises = notifications
-                            .filter((n) => !n.read)
-                            .map((n) =>
-                              updateDoc(doc(db, 'notifications', firebaseUser.uid, 'items', n.id), {
-                                read: true
-                              })
-                            );
+                          const unread = notifications.filter((n) => !n.read);
+                          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+                          const batchPromises = unread.map((n) =>
+                            updateDoc(doc(db, 'notifications', firebaseUser.uid, 'items', n.id), {
+                              read: true
+                            })
+                          );
                           await Promise.all(batchPromises);
                         }}
                       >
@@ -2875,8 +3552,8 @@ export default function App() {
                                 <button
                                   type="button"
                                   className="uc"
-                                  onClick={() => {
-                                    const targetUser = allUsersList.find((u) => u.uid === post.uid);
+                                  onClick={async () => {
+                                    const targetUser = allUsersList.find((u) => u.uid === post.uid) || (await ensureUserLoadedByUid(post.uid));
                                     if (targetUser) {
                                       setViewedAccount(targetUser);
                                       window.location.hash = `#/akun?u=${encodeURIComponent(targetUser.username)}`;
@@ -2897,8 +3574,8 @@ export default function App() {
                                     <button
                                       type="button"
                                       className="un"
-                                      onClick={() => {
-                                        const targetUser = allUsersList.find((u) => u.uid === post.uid);
+                                      onClick={async () => {
+                                        const targetUser = allUsersList.find((u) => u.uid === post.uid) || (await ensureUserLoadedByUid(post.uid));
                                         if (targetUser) {
                                           setViewedAccount(targetUser);
                                           window.location.hash = `#/akun?u=${encodeURIComponent(targetUser.username)}`;
@@ -3217,9 +3894,9 @@ export default function App() {
                       <button
                         className="pill o"
                         disabled={postsLoading}
-                        onClick={() => fetchPosts(false)}
+                        onClick={() => fetchPosts('more')}
                       >
-                        {postsLoading ? 'Memuat...' : 'Muat 20 Postingan Lainnya'}
+                        {postsLoading ? 'Memuat...' : 'Muat lagi'}
                       </button>
                     </div>
                   )}
@@ -3264,15 +3941,23 @@ export default function App() {
                       onClick={async () => {
                         if (!annText.trim() || !firebaseUser || !userProfile) return;
                         try {
+                          const now = Date.now();
                           const newAnnDoc = doc(collection(db, 'announcements'));
-                          await setDoc(newAnnDoc, {
+                          const newAnn: AnnouncementItem = {
                             id: newAnnDoc.id,
                             content: annText.trim(),
                             category: annCategory,
                             authorName: userProfile.displayName,
                             authorRole: roleLabel,
                             authorUid: firebaseUser.uid,
-                            createdAt: Date.now()
+                            createdAt: now
+                          };
+                          await setDoc(newAnnDoc, newAnn);
+                          await setDoc(doc(db, 'meta', 'pengumuman'), { updatedAt: now }, { merge: true });
+                          setAnnouncements((prev) => {
+                            const next = [newAnn, ...prev];
+                            safeWriteCache(CACHE_KEYS.ANN, { updatedAt: now, items: next });
+                            return next;
                           });
                           setAnnText('');
                           if (annInputRef.current) annInputRef.current.style.height = 'auto';
@@ -3308,8 +3993,19 @@ export default function App() {
                           className="rt"
                           onClick={async () => {
                             if (confirm('Hapus pengumuman ini?')) {
-                              await deleteDoc(doc(db, 'announcements', a.id));
-                              showToast('Pengumuman dihapus.');
+                              try {
+                                const now = Date.now();
+                                await deleteDoc(doc(db, 'announcements', a.id));
+                                await setDoc(doc(db, 'meta', 'pengumuman'), { updatedAt: now }, { merge: true });
+                                setAnnouncements((prev) => {
+                                  const next = prev.filter((item) => item.id !== a.id);
+                                  safeWriteCache(CACHE_KEYS.ANN, { updatedAt: now, items: next });
+                                  return next;
+                                });
+                                showToast('Pengumuman dihapus.');
+                              } catch (error) {
+                                handleFirestoreError(error, OperationType.DELETE, `announcements/${a.id}`);
+                              }
                             }
                           }}
                           aria-label="Hapus pengumuman"
@@ -3349,7 +4045,10 @@ export default function App() {
                     <div key={k.id} className="k">
                       <div>
                         {k.n}
-                        <small>3 pertemuan</small>
+                        <small>
+                          3 pertemuan
+                          {typeof classMemberCounts[k.id] === 'number' ? ` · ${classMemberCounts[k.id]} peserta` : ''}
+                        </small>
                       </div>
 
                       <div className="kact">
@@ -3853,6 +4552,7 @@ export default function App() {
                                     createdBy: userProfile.displayName
                                   };
                                   await setDoc(newMateriDoc, newMateri);
+                                  setClassMateri((prev) => [newMateri, ...prev]);
                                   setMateriTitle('');
                                   setMateriDesc('');
                                   setMateriLink('');
@@ -3904,6 +4604,7 @@ export default function App() {
                                           if (confirm(`Hapus materi "${m.title}"?`)) {
                                             try {
                                               await deleteDoc(doc(db, 'kelas', currentClassId, 'materi', m.id));
+                                              setClassMateri((prev) => prev.filter((item) => item.id !== m.id));
                                               showToast('Materi dihapus.');
                                             } catch (err) {
                                               handleFirestoreError(err, OperationType.DELETE, `kelas/${currentClassId}/materi`);
@@ -4029,35 +4730,49 @@ export default function App() {
                       )}
 
                       <h3 className="sech" style={{ fontSize: '18px', fontWeight: 800, margin: '16px 0 10px' }}>
-                        Daftar Anggota Aktif ({classMembers.filter((m) => m.status === 'ok').length})
+                        Daftar Anggota Aktif ({classMemberCounts[currentClassId] ?? classMembers.filter((m) => m.status === 'ok').length})
                       </h3>
                       {classMembers.filter((m) => m.status === 'ok').length === 0 ? (
                         <p style={{ color: 'var(--ink2)', fontSize: '14px' }}>
-                          Belum ada peserta yang bergabung di kelas ini.
+                          {classMembersLoading ? 'Memuat daftar anggota...' : 'Belum ada peserta yang bergabung di kelas ini.'}
                         </p>
                       ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          {classMembers
-                            .filter((m) => m.status === 'ok')
-                            .map((u) => (
-                              <div key={u.uid} className="k" style={{ alignItems: 'center' }}>
-                                <div>
-                                  <b>{u.displayName}</b>
-                                  <small>@{u.username}</small>
+                        <>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            {classMembers
+                              .filter((m) => m.status === 'ok')
+                              .map((u) => (
+                                <div key={u.uid} className="k" style={{ alignItems: 'center' }}>
+                                  <div>
+                                    <b>{u.displayName}</b>
+                                    <small>@{u.username}</small>
+                                  </div>
+                                  <div className="kact">
+                                    <button
+                                      className="phb"
+                                      type="button"
+                                      onClick={() => handleKickMember(u)}
+                                      style={{ color: '#E0245E', borderColor: '#E0245E' }}
+                                    >
+                                      Hapus dari Kelas
+                                    </button>
+                                  </div>
                                 </div>
-                                <div className="kact">
-                                  <button
-                                    className="phb"
-                                    type="button"
-                                    onClick={() => handleKickMember(u)}
-                                    style={{ color: '#E0245E', borderColor: '#E0245E' }}
-                                  >
-                                    Hapus dari Kelas
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                        </div>
+                              ))}
+                          </div>
+                          {hasMoreClassMembers && (
+                            <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                              <button
+                                type="button"
+                                className="pill o"
+                                disabled={classMembersLoading}
+                                onClick={() => loadClassMembersPage(false, currentClassId)}
+                              >
+                                {classMembersLoading ? 'Memuat...' : 'Muat lagi'}
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -4141,6 +4856,11 @@ export default function App() {
                                               pjClass: null,
                                               pjClasses: []
                                             });
+                                            setAllUsersList((prev) =>
+                                              prev.map((u) =>
+                                                u.uid === pjUser.uid ? { ...u, role: 'member', pjClass: null, pjClasses: [] } : u
+                                              )
+                                            );
                                             showToast(`Peran PJ ${pjUser.displayName} berhasil dicabut.`);
                                           } catch (err: any) {
                                             handleFirestoreError(err, OperationType.UPDATE, `users/${pjUser.uid}`);
@@ -4238,10 +4958,21 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '6px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
+                            {hasMoreModUsers && (
+                              <button
+                                type="button"
+                                className="phb"
+                                disabled={modUsersLoading}
+                                onClick={() => loadUsersPage(false)}
+                              >
+                                {modUsersLoading ? 'Memuat anggota...' : 'Muat lagi daftar anggota'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="pill"
+                              style={{ marginLeft: 'auto' }}
                               disabled={!pjAssignUserId || pjAssignClasses.length === 0}
                               onClick={async () => {
                                 if (!pjAssignUserId || pjAssignClasses.length === 0) return;
@@ -4252,6 +4983,13 @@ export default function App() {
                                     pjClasses: pjAssignClasses,
                                     pjClass: pjAssignClasses[0]
                                   });
+                                  setAllUsersList((prev) =>
+                                    prev.map((u) =>
+                                      u.uid === pjAssignUserId
+                                        ? { ...u, role: 'pj', pjClasses: [...pjAssignClasses], pjClass: pjAssignClasses[0] }
+                                        : u
+                                    )
+                                  );
                                   showToast(`${targetUser?.displayName || 'Anggota'} berhasil diangkat sebagai PJ kelas.`);
                                   setPjAssignUserId('');
                                 } catch (err: any) {
@@ -4279,17 +5017,8 @@ export default function App() {
               <h2 className="t">Portal Link UT</h2>
               <p className="lead">Kumpulan link resmi UT.</p>
 
-              {[
-                { title: 'MyUT', url: 'https://myut.ut.ac.id', desc: 'myut.ut.ac.id' },
-                { title: 'Tuton', url: 'https://elearning.ut.ac.id', desc: 'elearning.ut.ac.id' },
-                { title: 'Kalender Akademik', url: 'https://ut.ac.id/kalender-akademik', desc: 'ut.ac.id/kalender-akademik' },
-                { title: 'Katalog Mahasiswa', url: 'https://ut.ac.id/katalog', desc: 'ut.ac.id/katalog' },
-                { title: 'Ruang Baca Modul', url: 'https://pustaka.ut.ac.id', desc: 'pustaka.ut.ac.id' },
-                { title: 'Praktikum/Tuweb/TTM', url: 'https://silayar.ut.ac.id', desc: 'silayar.ut.ac.id' },
-                { title: 'Informasi Kelulusan dan Surat Keaktifan Studi', url: 'https://aksi.ut.ac.id', desc: 'aksi.ut.ac.id' },
-                { title: 'Laporan Mahasiswa', url: 'https://hallo-ut.ut.ac.id', desc: 'hallo-ut.ut.ac.id' }
-              ].map((link, idx) => (
-                <a key={idx} className="link" href={link.url} target="_blank" rel="noopener noreferrer">
+              {portalLinks.map((link, idx) => (
+                <a key={link.id || idx} className="link" href={link.url} target="_blank" rel="noopener noreferrer">
                   <div>
                     {link.title}
                     <small>{link.desc}</small>
@@ -4336,7 +5065,96 @@ export default function App() {
 
               {moderasiTab === 'rep' && (
                 <div id="mbody">
-                  <p className="note">Tidak ada laporan yang menunggu. Semua aman.</p>
+                  {(() => {
+                    const pendingReports = reportsList.filter((r) => r.status === 'pending');
+                    if (pendingReports.length === 0) {
+                      return (
+                        <>
+                          <p className="note">
+                            {reportsLoading ? 'Memuat laporan...' : 'Tidak ada laporan yang menunggu. Semua aman.'}
+                          </p>
+                          {hasMoreReports && (
+                            <div style={{ textAlign: 'center', marginTop: '12px' }}>
+                              <button
+                                type="button"
+                                className="pill o"
+                                disabled={reportsLoading}
+                                onClick={() => loadReportsPage(false)}
+                              >
+                                {reportsLoading ? 'Memuat...' : 'Muat lagi'}
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      );
+                    }
+                    return (
+                      <div className="panel2" style={{ marginTop: '12px' }}>
+                        {pendingReports.map((rep) => (
+                          <div key={rep.id} className="k" style={{ alignItems: 'center' }}>
+                            <div>
+                              <b>{rep.targetAuthorName}</b>
+                              <small>
+                                {rep.targetType} · {formatCommentDate(rep.createdAt)}
+                              </small>
+                              <div style={{ fontSize: '13px', color: 'var(--ink2)', marginTop: '4px' }}>
+                                "{rep.contentSnippet}"
+                              </div>
+                            </div>
+                            <div className="kact" style={{ display: 'flex', gap: '6px' }}>
+                              <button
+                                type="button"
+                                className="phb"
+                                onClick={async () => {
+                                  await updateDoc(doc(db, 'reports', rep.id), { status: 'dismissed' });
+                                  setReportsList((prev) => prev.map((r) => (r.id === rep.id ? { ...r, status: 'dismissed' } : r)));
+                                  showToast('Laporan diabaikan.');
+                                }}
+                              >
+                                Abaikan
+                              </button>
+                              <button
+                                type="button"
+                                className="pill o"
+                                onClick={async () => {
+                                  const now = Date.now();
+                                  await updateDoc(doc(db, 'reports', rep.id), { status: 'resolved' });
+                                  if (rep.targetType === 'post' && rep.postId) {
+                                    await updateDoc(doc(db, 'posts', rep.postId), {
+                                      deleted: true,
+                                      deletedAt: now,
+                                      updatedAt: now
+                                    }).catch(() => {});
+                                    setPosts((prev) => {
+                                      const next = prev.filter((p) => p.id !== rep.postId);
+                                      savePostsToCache(next);
+                                      return next;
+                                    });
+                                  }
+                                  setReportsList((prev) => prev.map((r) => (r.id === rep.id ? { ...r, status: 'resolved' } : r)));
+                                  showToast('Laporan diselesaikan.');
+                                }}
+                              >
+                                Hapus konten
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                        {hasMoreReports && (
+                          <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                            <button
+                              type="button"
+                              className="pill o"
+                              disabled={reportsLoading}
+                              onClick={() => loadReportsPage(false)}
+                            >
+                              {reportsLoading ? 'Memuat...' : 'Muat lagi'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -4490,6 +5308,7 @@ export default function App() {
                                     onClick={async () => {
                                       if (confirm(`Cabut hak admin ${a.displayName}?`)) {
                                         await updateDoc(doc(db, 'users', a.uid), { role: 'member' });
+                                        setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, role: 'member' } : u)));
                                         showToast(`${a.displayName} bukan admin lagi`);
                                       }
                                     }}
@@ -4504,6 +5323,7 @@ export default function App() {
                                       onClick={async () => {
                                         if (confirm(`Jadikan ${a.displayName} admin? Admin punya semua hak, termasuk mengatur peran anggota lain.`)) {
                                           await updateDoc(doc(db, 'users', a.uid), { role: 'admin' });
+                                          setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, role: 'admin' } : u)));
                                           showToast(`${a.displayName} sekarang admin`);
                                         }
                                       }}
@@ -4516,6 +5336,7 @@ export default function App() {
                                       onClick={async () => {
                                         const newRole = isTargetMod ? 'member' : 'moderator';
                                         await updateDoc(doc(db, 'users', a.uid), { role: newRole });
+                                        setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, role: newRole } : u)));
                                         showToast(`${a.displayName} ${newRole === 'moderator' ? 'sekarang moderator' : 'bukan moderator lagi'}`);
                                       }}
                                     >
@@ -4534,8 +5355,10 @@ export default function App() {
                                         type="button"
                                         className="pill o"
                                         onClick={async () => {
+                                          const prevClass = a.pjClass;
                                           await updateDoc(doc(db, 'users', a.uid), { pjClass: null });
-                                          showToast(`${a.displayName} bukan PJ ${a.pjClass} lagi`);
+                                          setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, pjClass: null } : u)));
+                                          showToast(`${a.displayName} bukan PJ ${prevClass} lagi`);
                                         }}
                                       >
                                         Cabut PJ
@@ -4555,6 +5378,7 @@ export default function App() {
                                           const sel = document.getElementById(`pjs_${a.uid}`) as HTMLSelectElement;
                                           const val = sel?.value || 'desain';
                                           await updateDoc(doc(db, 'users', a.uid), { pjClass: val });
+                                          setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, pjClass: val } : u)));
                                           setSelectedUserForPj(null);
                                           showToast(`${a.displayName} sekarang PJ ${val}`);
                                         }}
@@ -4618,6 +5442,7 @@ export default function App() {
                                         onClick={async () => {
                                           const newHm = { ...(a.hm || {}), [key]: !currentVal };
                                           await updateDoc(doc(db, 'users', a.uid), { hm: newHm });
+                                          setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, hm: newHm } : u)));
                                         }}
                                       >
                                         <span>{label}</span>
@@ -4650,6 +5475,7 @@ export default function App() {
                                         onClick={async () => {
                                           const newHk = { ...(a.hk || {}), [key]: !currentVal };
                                           await updateDoc(doc(db, 'users', a.uid), { hk: newHk });
+                                          setAllUsersList((prev) => prev.map((u) => (u.uid === a.uid ? { ...u, hk: newHk } : u)));
                                         }}
                                       >
                                         <span>{label}</span>
@@ -4665,6 +5491,18 @@ export default function App() {
                       );
                     })
                   )}
+                          {hasMoreModUsers && (
+                            <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                              <button
+                                type="button"
+                                className="pill o"
+                                disabled={modUsersLoading}
+                                onClick={() => loadUsersPage(false)}
+                              >
+                                {modUsersLoading ? 'Memuat...' : 'Muat lagi'}
+                              </button>
+                            </div>
+                          )}
                   </div>
                 </>
               );

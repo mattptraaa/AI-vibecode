@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { CLASS_MATERIALS, MeetingPreview, MeetingContent, QuizAnswer } from '../data/classMaterials';
 import { seedAllClassesToFirestore } from '../utils/classSeeder';
@@ -75,10 +75,10 @@ export const ClassMeetingsView: React.FC<ClassMeetingsViewProps> = ({
   const [editNotice, setEditNotice] = useState<string>('');
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
 
-  // 1. Listen to meeting previews from Firestore
+  // 1. Fetch meeting previews once from Firestore (replaces 3 onSnapshot listeners)
   useEffect(() => {
+    let cancelled = false;
     setLoadingPreviews(true);
-    const unsubscribes: (() => void)[] = [];
 
     // Fallback initial data from CLASS_MATERIALS
     const initialMap: Record<string, MeetingPreview> = {};
@@ -87,34 +87,33 @@ export const ClassMeetingsView: React.FC<ClassMeetingsViewProps> = ({
     });
     setMeetingsPreviews(initialMap);
 
-    // Subscribe to each meeting preview doc
-    classDef.meetings.forEach((m) => {
-      const meetingRef = doc(db, 'kelas', classId, 'meetings', m.preview.id);
-      const unsub = onSnapshot(
-        meetingRef,
-        (snap) => {
-          if (snap.exists()) {
-            const data = snap.data() as MeetingPreview;
-            setMeetingsPreviews((prev) => ({
-              ...prev,
-              [m.preview.id]: {
-                ...m.preview,
-                ...data
-              }
-            }));
-          }
-        },
-        (err) => {
-          console.warn('Snapshot error for preview meeting:', err.message);
+    const loadPreviews = async () => {
+      try {
+        const snap = await getDocs(collection(db, 'kelas', classId, 'meetings'));
+        if (cancelled) return;
+        if (!snap.empty) {
+          const merged: Record<string, MeetingPreview> = { ...initialMap };
+          snap.docs.forEach((d) => {
+            const data = d.data() as MeetingPreview;
+            if (merged[d.id]) {
+              merged[d.id] = { ...merged[d.id], ...data };
+            }
+          });
+          setMeetingsPreviews(merged);
         }
-      );
-      unsubscribes.push(unsub);
-    });
+      } catch (err: any) {
+        console.warn('Error loading preview meetings:', err?.message || err);
+      } finally {
+        if (!cancelled) {
+          setLoadingPreviews(false);
+        }
+      }
+    };
 
-    setLoadingPreviews(false);
+    loadPreviews();
 
     return () => {
-      unsubscribes.forEach((u) => u());
+      cancelled = true;
     };
   }, [classId, classDef]);
 

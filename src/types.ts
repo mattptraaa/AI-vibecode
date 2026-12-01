@@ -86,6 +86,8 @@ export interface PostItem {
   createdAt: number;
   updatedAt?: number;
   editedAt?: number;
+  deleted?: boolean;
+  deletedAt?: number;
   // Local UI state
   commentsOpen?: boolean;
   commentsSort?: 'new' | 'old';
@@ -98,6 +100,7 @@ export interface KelasItem {
   name: string;
   description: string;
   meetingsCount: number;
+  memberCount?: number;
 }
 
 export interface KelasMemberItem {
@@ -189,4 +192,16 @@ export interface AboutItem {
   link: string;
   icon?: string;
   createdAt?: number;
+}
+
+export interface PortalLinkItem {
+  id?: string;
+  title: string;
+  url: string;
+  desc: string;
+  order?: number;
+}
+
+export interface MetaDoc {
+  updatedAt: number;
 }

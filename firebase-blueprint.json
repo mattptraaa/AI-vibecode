@@ -44,7 +44,9 @@
         "reportsCount": { "type": "number" },
         "isReported": { "type": "boolean" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" }
       },
       "required": ["uid", "authorName", "topic", "createdAt"]
     },
@@ -76,6 +78,7 @@
         "name": { "type": "string", "maxLength": 100 },
         "description": { "type": "string", "maxLength": 300 },
         "meetingsCount": { "type": "number" },
+        "memberCount": { "type": "number" },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "name"]
@@ -229,6 +232,28 @@
         "createdAt": { "type": "number" }
       },
       "required": ["title", "description", "link"]
+    },
+    "MetaDoc": {
+      "title": "MetaDoc",
+      "description": "Metadata document tracking collection updatedAt timestamps for client cache validation",
+      "type": "object",
+      "properties": {
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["updatedAt"]
+    },
+    "PortalLink": {
+      "title": "PortalLink",
+      "description": "Official Universitas Terbuka portal links",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "url": { "type": "string" },
+        "desc": { "type": "string" },
+        "order": { "type": "number" }
+      },
+      "required": ["title", "url", "desc"]
     }
   },
   "firestore": {
@@ -287,6 +312,14 @@
     "/about_items/{itemId}": {
       "schema": "AboutItem",
       "description": "About page informational links and social cards"
+    },
+    "/meta/{metaId}": {
+      "schema": "MetaDoc",
+      "description": "Cache invalidation timestamps for announcements, about_items, and portal_links"
+    },
+    "/portal_links/{linkId}": {
+      "schema": "PortalLink",
+      "description": "Official UT portal links"
     }
   }
 }
